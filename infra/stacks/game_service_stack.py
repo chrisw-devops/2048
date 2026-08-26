@@ -226,7 +226,9 @@ class GameServiceStack(Stack):
             scale_out_cooldown=Duration.minutes(1),
         )
 
-        CfnOutput(
+        # Kept as an attribute so a CDK Pipelines stage can pass it into a
+        # post-deploy smoke test via `env_from_cfn_outputs`.
+        self.game_url_output = CfnOutput(
             self,
             "GameUrl",
             value=f"http://{service.load_balancer.load_balancer_dns_name}",

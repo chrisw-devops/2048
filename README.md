@@ -33,7 +33,7 @@ App scope in `infra/app.py` so the tags cover any stack added later.
 
 `infra/app.py` applies [cdk-nag](https://github.com/cdklabs/cdk-nag)'s AWS Solutions rule pack as a
 CDK Aspect at App scope, so every stack is checked on synth. A CSV report lands in
-`cdk.out/AwsSolutions--Game2048Stack-NagReport.csv`.
+`cdk.out/AwsSolutions--<stack>-NagReport.csv`.
 
 `cdk synth` passes clean — every finding in the report is either compliant or suppressed with a
 documented reason. Two suppressions live next to the resources they excuse in
@@ -48,8 +48,52 @@ same policy are already scoped to the asset repository and the stack's log group
 `game_service_stack.py`: the load balancer is internet-facing by design, and only the port-80
 listener is opened — the task security group accepts traffic from the ALB group alone.
 
+The pipeline stack suppresses `AwsSolutions-IAM5` and `AwsSolutions-CB4` on the `CodePipeline`
+construct subtree: the wildcards and the default artifact encryption come from CDK-generated pipeline
+internals (pipeline role, CodeBuild roles, asset publishing roles) that can't be tightened without
+escape hatches. The artifact bucket the stack owns itself is compliant.
+
 cdk-nag is pinned to the 2.x line because that is where rule packs are Aspects — v3 replaced the
 Aspect model with the `Validations.of(app).addPlugins(...)` plugin API.
+
+## CI/CD pipeline (optional)
+
+`infra/stacks/pipeline_stack.py` defines a self-mutating [CDK Pipeline](https://docs.aws.amazon.com/cdk/v2/guide/cdk_pipeline.html)
+that sources from GitHub through a CodeStar (CodeConnections) connection, so no token or webhook
+secret is stored in the account:
+
+```
+Source          GitHub via CodeStar Connection
+Build/Synth     pip install -r infra/requirements.txt && cdk synth
+UpdatePipeline  self mutation
+Assets          builds app/Dockerfile on an ARM CodeBuild host, pushes to the bootstrap ECR repo
+Deploy          pytest  ->  Deploy-Game2048Stack  ->  smoke test (curl the ALB URL)
+```
+
+The smoke test reads the ALB URL from the stack's `GameUrl` output, polls it until it answers, and
+checks the page renders. The pre-deploy step runs the same `infra/tests` suite you can run locally.
+
+Create and authorize the connection first — a new one stays `PENDING` until you finish the handshake
+in the console, and CDK cannot do that for you:
+
+```bash
+aws codeconnections create-connection --provider-type GitHub --connection-name github-2048
+```
+
+Then deploy the pipeline once by hand. It self-mutates from the repo after that:
+
+```bash
+cd infra
+cdk deploy Game2048PipelineStack \
+  -c pipeline:connectionArn=arn:aws:codeconnections:REGION:ACCOUNT:connection/ID \
+  -c pipeline:repository=OWNER/REPO \
+  -c pipeline:branch=main
+```
+
+The pipeline stack is only synthesized when `pipeline:connectionArn` is supplied, so the plain
+`cdk synth` / `cdk deploy` flow under [Deploy](#deploy) is unaffected. Note the pipeline deploys the game
+under the stack name `Deploy-Game2048Stack`, which is separate from a hand-deployed `Game2048Stack` —
+running both gives you two VPCs and two load balancers.
 
 ## Infrastructure tests
 
@@ -93,7 +137,8 @@ cdk deploy
 ```
 
 Tear down with `cdk destroy`. The ALB access log bucket is retained on purpose (a non-empty bucket
-blocks the delete), so remove it by hand afterwards if you don't want it.
+blocks the delete), so remove it by hand afterwards if you don't want it. The pipeline's artifact
+bucket is retained for the same reason.
 
 ## Credits
 

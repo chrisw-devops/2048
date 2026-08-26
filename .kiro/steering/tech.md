@@ -31,12 +31,32 @@
 - Target-tracking auto scaling on CPU (60%), plus deployment circuit breaker with rollback
 - Tags are applied at `App` scope in `app.py` via `cdk.Tags.of(app)`: `Project=2048-ecs-demo`, `CostCentre=NGDE`, `Owner=Chris`. They propagate to every taggable resource in every stack. Two exceptions are unavoidable: the CDK-generated `VpcRestrictDefaultSG` custom-resource provider role and Lambda are synthesized as raw `CfnResource` without a tag manager, so the `Tags` aspect can't reach them — tagging those would need a `Properties.Tags` escape hatch.
 
+## CI/CD pipeline (`infra/stacks/pipeline_stack.py`)
+
+- Optional self-mutating CDK Pipeline (`aws_cdk.pipelines.CodePipeline`, an L3 over CodePipeline + CodeBuild). `PipelineStack` plus the `GameStage` (`cdk.Stage`) it deploys live in the same module
+- Only synthesized when `pipeline:connectionArn` is in CDK context, so plain `cdk synth`/`cdk deploy` remains the single-stack flow it was. Context keys: `pipeline:connectionArn`, `pipeline:repository` (`owner/repo`), `pipeline:branch` (defaults to `main`)
+- Source is GitHub via `CodePipelineSource.connection` (CodeStar/CodeConnections) — no token or webhook secret in the account. The connection must be created and authorized by hand first (a new connection stays `PENDING` until you finish the handshake in the console); CDK cannot do that
+- Stages: `Source` → `Build/Synth` → `UpdatePipeline` (self mutation) → `Assets` → `Deploy`. Inside `Deploy`, run orders are 1 `UnitTests`, 2/3 the CloudFormation prepare/execute of `Deploy-Game2048Stack`, 4 `SmokeTest`
+- The synth step installs `infra/requirements.txt` and runs `cdk synth` from `infra/`, with `primary_output_directory="infra/cdk.out"` (the checkout root is the repo root, so paths are `infra/`-prefixed)
+- The synth step **must** forward the three `pipeline:` context values back into its own `cdk synth` (they are passed as CodeBuild env vars). Because `app.py` gates the stack on that context, omitting them would leave the pipeline stack out of the cloud assembly and self-mutation would fail to find it
+- Pre-deploy step runs `python -m pytest tests -q` from `infra/` after installing both requirements files. Post-deploy smoke test polls the ALB (`curl -sSf`, 10 attempts, 15s apart) and greps the response for `2048`. Its `GAME_URL` comes from `env_from_cfn_outputs` bound to `GameServiceStack.game_url_output`, which resolves to the deploy action's `#{namespace.GameUrl}` variable
+- `asset_publishing_code_build_defaults` pins asset projects to `LinuxArmBuildImage.AMAZON_LINUX_2_STANDARD_3_0` (`ARM_CONTAINER`, `SMALL`) so the `linux/arm64` image builds natively; on the default x86 image it would need qemu binfmt registered first. CodePipeline sets `PrivilegedMode` on the Docker asset project itself — don't set `privileged=True` in these defaults or the file-asset project gets it too
+- `cli_version` is pinned (`DEFAULT_CLI_VERSION`, currently `2.1031.1`) and used for both the CodePipeline-managed steps and the `npm install -g aws-cdk@...` in the synth step
+- `cross_account_keys=False` (no KMS key) and `publish_assets_in_parallel=False`, which is why the asset projects are named `DockerAsset`/`FileAsset` without an index — construct paths to depend on for suppressions
+- The artifact bucket is declared explicitly rather than left to CodePipeline, so it gets the same SSE-S3 + `enforce_ssl` + self-targeted `s3-access-logs/` posture as the ALB log bucket. It is versioned and on `RemovalPolicy.RETAIN`, so it is a second bucket left behind by `cdk destroy`
+- `pipeline.build_pipeline()` is called explicitly at the end of the constructor. CodePipeline otherwise builds itself during stack synthesis, which happens *after* Aspects run — the generated CodeBuild projects and roles would not exist when cdk-nag visits, and the suppressions would have nothing to attach to
+- The stage cannot be environment-agnostic: `GameServiceStack` enables ALB access logging, which needs a concrete region at synth time. It defaults to the pipeline stack's own account/region
+- The stage deploys under the CFN stack name `Deploy-Game2048Stack`, separate from a hand-deployed `Game2048Stack`. Running both means two VPCs and two ALBs
+
 ## Compliance checks (cdk-nag)
 
 - `infra/app.py` applies `cdk_nag.AwsSolutionsChecks(verbose=True)` as an Aspect at App scope, so every stack in the app is checked
 - Pinned to `cdk-nag==2.38.2` on purpose. cdk-nag 2.x exposes rule packs as CDK Aspects; v3 removed that and replaced it with the `Validations.of(app).addPlugins(...)` plugin API (`AwsSolutionsChecks` no longer implements `visit()`). v3 also requires `aws-cdk-lib>=2.266.0`. Don't bump to 3.x without converting `app.py` to the plugin API and raising the `aws-cdk-lib` pin.
-- Findings surface as annotations during `cdk synth`; a CSV report is written to `cdk.out/AwsSolutions--Game2048Stack-NagReport.csv`
-- **`cdk synth` passes clean** — no error-level findings; every entry in the report is `Compliant` or `Suppressed`
+- Findings surface as annotations during `cdk synth`; a CSV report is written per stack, e.g. `cdk.out/AwsSolutions--Game2048Stack-NagReport.csv` and `cdk.out/AwsSolutions--Game2048PipelineStack-NagReport.csv`
+- **`cdk synth` passes clean** — no error-level findings; every entry in every report is `Compliant` or `Suppressed`
+- Stacks inside a `Stage` do not get a report: the stage's copy of the game stack (`Deploy-Game2048Stack`) is not evaluated. Coverage for the game stack comes from the standalone `Game2048Stack` in the same app, which is identical
+- Pipeline suppressions live in `pipeline_stack.py` on the `CodePipeline` construct with `apply_to_children=True` — every finding in that stack comes from the pipeline subtree (pipeline role, CodeBuild project roles, asset publishing roles), and the artifact bucket this stack owns is compliant on its own. `AwsSolutions-IAM5`: CDK-generated wildcards for the artifact bucket prefix, the `cdk-*-role-*` bootstrap role pattern, and actions AWS only accepts on `"*"`. `AwsSolutions-CB4`: the CodeBuild projects use default S3-managed artifact encryption, since `cross_account_keys=False` means there is no customer-managed key
+- The pinned pack has no rule for CodeBuild privileged mode (only `CB4` and `CB5` evaluate CodeBuild), so the privileged Docker asset project needs no suppression — don't add one for a rule id that doesn't fire
 - `AwsSolutions-IAM5[Resource::*]` is suppressed in `game_service_stack.py` on `service.task_definition.execution_role` (with `apply_to_children=True`, `appliesTo: ["Resource::*"]`): `ecr:GetAuthorizationToken` in the CDK-generated execution role policy is account/region scoped and AWS only accepts `"*"` for it. The ECR pull and log-write statements in the same policy are already scoped to the asset repository and the stack's log group.
 - `AwsSolutions-EC23` is suppressed in `game_service_stack.py` on `service.load_balancer.connections.security_groups[0]` (with `apply_to_children=True`): the ALB is internet-facing by design, and CDK only opens the port-80 listener to 0.0.0.0/0, not a port range. The task security group is `Compliant` — it only accepts traffic from the ALB group.
 - `AwsSolutions-VPC7` is resolved: the VPC has a CloudWatch flow log attached in `game_service_stack.py`
@@ -49,6 +69,7 @@
 - `tests/test_game_service_stack.py` asserts against the synthesized CloudFormation template using `aws_cdk.assertions.Template` / `Match`: internet-facing application ALB, single Fargate service with `DesiredCount` 2, and container port 80 across the task definition, listener, target group and service registration
 - Synth-only — no AWS credentials and no Docker daemon needed. `DockerImageAsset` just stages the build context at synth time; the image is built by the CDK CLI at deploy time
 - cdk-nag is not applied in tests; it stays a synth-time concern in `app.py`
+- There is no test module for `pipeline_stack.py` yet. Note the pipeline's own pre-deploy step runs this same suite, so a test that synthesizes `PipelineStack` needs a concrete `env` and the `pipeline:` context values
 
 ## Common Commands
 
@@ -75,10 +96,20 @@ cdk deploy                         # builds + pushes the image, then deploys
 cdk destroy
 ```
 
+Deploy the optional pipeline (once, by hand — it self-mutates after that):
+```bash
+cdk deploy Game2048PipelineStack \
+  -c pipeline:connectionArn=arn:aws:codeconnections:REGION:ACCOUNT:connection/ID \
+  -c pipeline:repository=OWNER/REPO \
+  -c pipeline:branch=main
+```
+
 Infrastructure tests (from `infra/`):
 ```bash
 pip install -r requirements-dev.txt   # pytest, pinned in requirements-dev.txt
 python3 -m pytest tests -q
 ```
 
-There are no tests for the game code, and no linters or CI configs in this repo.
+There are no tests for the game code and no linters in this repo. CI/CD is defined in CDK
+(`stacks/pipeline_stack.py`) rather than as a provider config file — no GitHub Actions workflow,
+`buildspec.yml` or similar; the buildspecs are generated by CDK Pipelines.

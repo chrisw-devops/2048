@@ -25,7 +25,7 @@
 │           ├── bind_polyfill.js
 │           └── classlist_polyfill.js
 └── infra/                  # AWS CDK app (Python) — deploys app/ to ECS Fargate
-    ├── app.py              # CDK entry point; instantiates Game2048Stack, applies cdk-nag Aspect
+    ├── app.py              # CDK entry point; instantiates Game2048Stack (+ optional pipeline), applies cdk-nag Aspect
     ├── cdk.json            # CDK Toolkit config ("app": "python3 app.py")
     ├── requirements.txt    # aws-cdk-lib, constructs, cdk-nag
     ├── requirements-dev.txt
@@ -33,7 +33,8 @@
     ├── .venv/              # local virtualenv (not committed)
     ├── stacks/
     │   ├── __init__.py
-    │   └── game_service_stack.py   # VPC, ECS cluster, DockerImageAsset, ALB + Fargate service
+    │   ├── game_service_stack.py   # VPC, ECS cluster, DockerImageAsset, ALB + Fargate service
+    │   └── pipeline_stack.py       # GameStage + PipelineStack: CodePipeline that synths and deploys the stage
     └── tests/
         ├── __init__.py                  # makes pytest put infra/ on sys.path
         └── test_game_service_stack.py   # synth-only assertions on the generated template
@@ -51,13 +52,16 @@
 
 ## Conventions — infrastructure (`infra/`)
 
-- Python CDK v2. One stack (`GameServiceStack`) covering network, cluster, image asset and service; stack classes live under `stacks/`, one file per stack
+- Python CDK v2. `GameServiceStack` covers network, cluster, image asset and service; `PipelineStack` covers CI/CD. Stack classes live under `stacks/`, one file per stack
+- `pipeline_stack.py` holds both `PipelineStack` and the `GameStage` (`cdk.Stage`) it deploys. A Stage is not a stack, so it does not get its own file; it lives with the pipeline that adds it
+- Anything a pipeline step needs from a deployed stack is exposed as an attribute on the stack, then re-exposed on the stage — that is why `GameServiceStack` keeps its ALB URL `CfnOutput` as `self.game_url_output` (the smoke test reads it via `env_from_cfn_outputs`)
 - Prefer L2/L3 constructs (`ecs_patterns.ApplicationLoadBalancedFargateService`) over raw `Cfn*` resources
 - No physical resource names are hardcoded — CDK generates them so the stack can be deployed more than once per account
 - The Docker build context is passed into the stack as the `docker_context_path` prop from `app.py`, resolved from the repo root via `pathlib`. Don't hardcode relative paths inside the stack, they break when `cdk` runs from a different cwd
 - Tunables (`cpu`, `memory_limit_mib`, `desired_count`, `container_port`, `max_azs`, `nat_gateways`) are keyword-only constructor props with defaults, not environment variable lookups
 - `app/` is the Docker build context, so anything the image needs must live under `app/`. The `Dockerfile` `COPY game/ ...` path is relative to `app/`
 - App-wide concerns (tags, cdk-nag Aspects) are applied in `app.py` against the `App` scope, not inside individual stacks, so they cover any stack added later
-- cdk-nag rule suppressions belong next to the resource they excuse, via `NagSuppressions` in `game_service_stack.py` — not as blanket stack-level suppressions in `app.py`
+- cdk-nag rule suppressions belong next to the resource they excuse, via `NagSuppressions` in the stack module — not as blanket stack-level suppressions in `app.py`. In `pipeline_stack.py` that means suppressing on the `CodePipeline` construct subtree (which is where the findings originate) rather than on the stack
+- Account-specific values that cannot have a sensible default (the CodeStar connection ARN, the GitHub repo) come from CDK context in `app.py` under the `pipeline:` prefix, not from constructor defaults. The pipeline stack is only instantiated when `pipeline:connectionArn` is set, so plain `cdk synth` stays a single-stack app
 - Tests live in `infra/tests/`, one `test_<stack_module>.py` per stack, and assert against the synthesized template via `aws_cdk.assertions.Template.from_stack`. `tests/__init__.py` must stay so pytest adds `infra/` to `sys.path` and `from stacks... import` resolves; run pytest from `infra/`
 - Test fixtures build the `App` with the `context` block loaded from `cdk.json` so feature flags match CLI synth. Synth once per module (module-scoped fixture) rather than per test
