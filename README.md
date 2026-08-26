@@ -153,8 +153,10 @@ account. Two things to know before it works:
 
 The connection is wired up in exactly two places, and the split matters. It is registered once as the
 account's default GitHub credential (`AWS::CodeBuild::SourceCredential`), and the project's service
-role is granted `codeconnections:GetConnection`/`GetConnectionToken`/`UseConnection` on it so builds
-can redeem it for a GitHub token. The connection ARN deliberately does **not** appear on the project's
+role is granted `codeconnections:GetConnection`/`GetConnectionToken`/`UseConnection` on it so CodeBuild
+can redeem it for a GitHub token — both when it registers the webhook and when a build clones the repo.
+That grant sits in a policy of its own so the project can depend on it; see the comment in
+`pipeline_stack.py` before moving it. The connection ARN deliberately does **not** appear on the project's
 own `Source.Auth`: that counts as passing a connection to a service, which requires
 `codeconnections:PassConnection`, and its `PassedToService` condition doesn't recognise CodeBuild.
 Setting it makes CloudFormation reject the project with `User is not authorized to access connection`

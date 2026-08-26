@@ -356,8 +356,9 @@ class PipelineStack(Stack):
           makes CloudFormation reject the project outright.
 
         The project's service role separately needs to be allowed to redeem the
-        connection for a GitHub token, which is the ``codeconnections`` policy
-        near the end.
+        connection for a GitHub token. That grant lives in its own
+        ``iam.Policy`` rather than the role's default policy, for ordering
+        reasons spelled out where it is created.
         """
         owner, _, repo = repository.partition("/")
         if not owner or not repo:
@@ -470,21 +471,42 @@ class PipelineStack(Stack):
         # without referencing the connection itself.
 
         # --- Runner permissions ------------------------------------------
+        runner_role = project.role
+        if runner_role is None:  # Project always creates one when not passed.
+            raise ValueError("expected the CodeBuild project to have a role")
+
         # The project's own role is what exchanges the connection for a GitHub
-        # token when it clones the repo and registers the runner. Without this
-        # the project is created but every build fails in Download_Source with
-        # "authentication required for primary source". Scoped to the one
-        # connection.
-        project.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=[
-                    "codeconnections:GetConnection",
-                    "codeconnections:GetConnectionToken",
-                    "codeconnections:UseConnection",
-                ],
-                resources=[connection_arn],
-            )
+        # token, both when CodeBuild registers the webhook while the project is
+        # being created and later when a build clones the repo.
+        #
+        # This is a policy of its own rather than an add_to_role_policy call,
+        # and it has to stay that way. add_to_role_policy lands in the role's
+        # DefaultPolicy, and the statements CDK generates there embed the
+        # project name in log group and report group ARNs - so DefaultPolicy
+        # already depends on the project. CloudFormation therefore creates the
+        # project *first*, CreateWebhook runs before the role can read the
+        # connection, and the project fails with
+        # "Access denied to connection <arn>". Making the project depend on
+        # DefaultPolicy to fix the order is a circular dependency.
+        #
+        # A separate policy naming only the connection breaks the cycle:
+        # nothing in it refers to the project, so the project can depend on it.
+        connection_access = iam.Policy(
+            self,
+            "GitHubActionsRunnerConnectionAccess",
+            roles=[runner_role],
+            statements=[
+                iam.PolicyStatement(
+                    actions=[
+                        "codeconnections:GetConnection",
+                        "codeconnections:GetConnectionToken",
+                        "codeconnections:UseConnection",
+                    ],
+                    resources=[connection_arn],
+                )
+            ],
         )
+        cfn_project.add_dependency(connection_access.node.default_child)
 
         # The workflow's `cdk diff` step compares the synthesized template
         # against what is deployed, which is a read of the live stack. Scoped
@@ -527,23 +549,6 @@ class PipelineStack(Stack):
                 ],
             )
         )
-
-        # Creating the project is not just a record write: because the source
-        # has `Webhook: true`, CodeBuild synchronously calls CreateWebhook,
-        # which redeems the connection above *through this project's service
-        # role*. The role's inline policy is a separate CloudFormation
-        # resource, and CDK makes the project depend on the role but not on the
-        # role's default policy - so CloudFormation is free to create the
-        # project first and CreateWebhook fails with
-        # "Access denied to connection <arn>". Order it explicitly.
-        #
-        # This has to come after every add_to_role_policy call above, since the
-        # default policy construct only exists once something has been added to
-        # it.
-        if project.role is not None:
-            default_policy = project.role.node.try_find_child("DefaultPolicy")
-            if default_policy is not None:
-                cfn_project.add_dependency(default_policy.node.default_child)
 
         self._suppress_runner_nag_findings(project)
 
