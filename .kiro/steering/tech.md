@@ -29,6 +29,7 @@
 - ALB access logs go to a dedicated S3 bucket (`AlbAccessLogs`) under the `alb` prefix, wired up with `load_balancer.log_access_logs()`. Encryption is SSE-S3 (`BucketEncryption.S3_MANAGED`) because ALB log delivery does not support SSE-KMS. Server access logging targets the same bucket under the `s3-access-logs/` prefix, which satisfies `AwsSolutions-S1` without a second bucket. A 30-day lifecycle expiration keeps it bounded.
 - The access log bucket is the one resource on `RemovalPolicy.RETAIN`, so `cdk destroy` leaves it behind for manual cleanup. `auto_delete_objects=True` would fix that but provisions a CDK custom-resource Lambda that raises fresh `AwsSolutions-IAM4`/`IAM5` findings — don't switch without also suppressing those.
 - Target-tracking auto scaling on CPU (60%), plus deployment circuit breaker with rollback
+- Tags are applied at `App` scope in `app.py` via `cdk.Tags.of(app)`: `Project=2048-ecs-demo`, `CostCentre=NGDE`, `Owner=Chris`. They propagate to every taggable resource in every stack. Two exceptions are unavoidable: the CDK-generated `VpcRestrictDefaultSG` custom-resource provider role and Lambda are synthesized as raw `CfnResource` without a tag manager, so the `Tags` aspect can't reach them — tagging those would need a `Properties.Tags` escape hatch.
 
 ## Compliance checks (cdk-nag)
 

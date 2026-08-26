@@ -33,7 +33,11 @@ GameServiceStack(
     ),
 )
 
+# Applied at the App scope so they propagate to every taggable resource in
+# every stack, including any stack added later.
 cdk.Tags.of(app).add("Project", "2048-ecs-demo")
+cdk.Tags.of(app).add("CostCentre", "NGDE")
+cdk.Tags.of(app).add("Owner", "Chris")
 
 # cdk-nag: validate every stack in the app against the AWS Solutions rule pack.
 # Applied at the App scope so it covers any stack added later. Findings are

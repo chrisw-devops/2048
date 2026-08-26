@@ -23,6 +23,9 @@ A containerized version of the classic 2048 game, deployed to Amazon ECS Fargate
 
 The ALB URL is emitted as the `GameUrl` stack output.
 
+Every taggable resource gets `Project=2048-ecs-demo`, `CostCentre=NGDE` and `Owner=Chris`, applied at
+App scope in `infra/app.py` so the tags cover any stack added later.
+
 > The listener is plain **HTTP on port 80** with no TLS. For anything beyond a demo, attach an
 > ACM certificate and set `redirect_http=True` on the service.
 
