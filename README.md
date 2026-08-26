@@ -32,10 +32,14 @@ The ALB URL is emitted as the `GameUrl` stack output.
 CDK Aspect at App scope, so every stack is checked on synth. A CSV report lands in
 `cdk.out/AwsSolutions--Game2048Stack-NagReport.csv`.
 
-> **`cdk synth` currently fails.** One unresolved error-level finding remains: a wildcard
-> resource in the CDK-generated task execution role (`AwsSolutions-IAM5`). It is a suppression
-> candidate rather than a code fix — acknowledge it with `NagSuppressions` and a reason before
-> deploying.
+`cdk synth` passes clean — every finding in the report is either compliant or suppressed with a
+documented reason. Two suppressions live next to the resources they excuse in
+`game_service_stack.py`.
+
+`AwsSolutions-IAM5` (`Resource::*`) is suppressed on the task execution role: the CDK-generated
+policy needs `ecr:GetAuthorizationToken`, which AWS only accepts on `"*"` because the token is
+account/region scoped rather than repository scoped. The ECR pull and log-write statements in the
+same policy are already scoped to the asset repository and the stack's log group.
 
 `AwsSolutions-EC23` (ALB security group open to `0.0.0.0/0`) is suppressed in
 `game_service_stack.py`: the load balancer is internet-facing by design, and only the port-80
@@ -62,7 +66,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 cdk bootstrap        # once per account/region
-cdk synth            # validate — writes cdk.out/, runs cdk-nag (see above)
+cdk synth            # validate — writes cdk.out/, runs cdk-nag
 cdk deploy
 ```
 
