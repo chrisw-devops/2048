@@ -528,6 +528,23 @@ class PipelineStack(Stack):
             )
         )
 
+        # Creating the project is not just a record write: because the source
+        # has `Webhook: true`, CodeBuild synchronously calls CreateWebhook,
+        # which redeems the connection above *through this project's service
+        # role*. The role's inline policy is a separate CloudFormation
+        # resource, and CDK makes the project depend on the role but not on the
+        # role's default policy - so CloudFormation is free to create the
+        # project first and CreateWebhook fails with
+        # "Access denied to connection <arn>". Order it explicitly.
+        #
+        # This has to come after every add_to_role_policy call above, since the
+        # default policy construct only exists once something has been added to
+        # it.
+        if project.role is not None:
+            default_policy = project.role.node.try_find_child("DefaultPolicy")
+            if default_policy is not None:
+                cfn_project.add_dependency(default_policy.node.default_child)
+
         self._suppress_runner_nag_findings(project)
 
         CfnOutput(
