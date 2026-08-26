@@ -8,6 +8,7 @@ A containerized version of the classic 2048 game, deployed to Amazon ECS Fargate
 | --- | --- |
 | `app/` | Docker build context: the `Dockerfile` and the static `game/` assets |
 | `infra/` | CDK app that builds the image and deploys it |
+| `.github/workflows/` | Pull request checks, run on a CodeBuild-hosted GitHub Actions runner |
 
 ## Architecture
 
@@ -53,6 +54,12 @@ The pipeline stack suppresses `AwsSolutions-IAM5` and `AwsSolutions-CB4` on the 
 construct subtree: the wildcards and the default artifact encryption come from CDK-generated pipeline
 internals (pipeline role, CodeBuild roles, asset publishing roles) that can't be tightened without
 escape hatches. The artifact bucket the stack owns itself is compliant.
+
+The same two rules are suppressed again on the PR checks runner project, which sits outside that
+subtree. Its wildcards are either CDK-generated for its own resources (log streams, report groups) or
+unavoidable — CloudFormation stack ARNs end in a generated id suffix, and the bootstrap lookup role
+name embeds a qualifier the stack doesn't know. It produces no build artifacts, so there is nothing
+for a customer-managed key to encrypt.
 
 cdk-nag is pinned to the 2.x line because that is where rule packs are Aspects — v3 replaced the
 Aspect model with the `Validations.of(app).addPlugins(...)` plugin API.
@@ -111,10 +118,49 @@ cdk deploy Game2048PipelineStack \
   -c pipeline:branch=main
 ```
 
+That deploy also creates the runner project behind [Pull request checks](#pull-request-checks), which
+reuses the same connection.
+
 The pipeline stack is only synthesized when `pipeline:connectionArn` is supplied, so the plain
 `cdk synth` / `cdk deploy` flow under [Deploy](#deploy) is unaffected. Note the pipeline deploys the game
 under the stack name `Deploy-Game2048Stack`, which is separate from a hand-deployed `Game2048Stack` —
 running both gives you two VPCs and two load balancers.
+
+## Pull request checks
+
+The pipeline covers merges. Pull requests are handled by `.github/workflows/pr-checks.yml`, which runs
+on a [CodeBuild-hosted GitHub Actions runner](https://docs.aws.amazon.com/codebuild/latest/userguide/action-runner.html)
+that `PipelineStack` provisions alongside the pipeline — an ARM Graviton container that CodeBuild
+registers as an ephemeral self-hosted runner, runs one job on, then throws away. The workflow keeps
+ordinary GitHub Actions syntax; only the compute moves into the account.
+
+Four steps: install the Python dependencies, run `pytest`, run `cdk diff` against the deployed stack,
+then have [Kiro CLI](https://kiro.dev/docs/cli/headless/) review the diff for CDK best practices and
+security issues in headless mode. `cdk diff` doubles as the cdk-nag gate, since synth fails on
+error-level findings. The review output lands in the job summary.
+
+The runner reuses the pipeline's CodeConnections connection, so it still needs no GitHub token in the
+account. Two things to know before it works:
+
+- **The review step needs a `KIRO_API_KEY` repository secret.** Generate one at
+  [app.kiro.dev](https://app.kiro.dev) and add it under Settings → Secrets and variables → Actions.
+  Without it the step is skipped and the rest of the workflow still runs. The agent runs with
+  `--trust-tools=fs_read`, so it can read and search the repo but cannot write to it or run commands.
+- **CodeBuild's GitHub credential is account-level**, one per server type and region. If CodeBuild in
+  this account is already connected to GitHub, creating it again fails the deploy — pass
+  `manage_github_source_credential=False` to `PipelineStack` and it will use the existing connection.
+
+Fork pull requests are skipped by design: a self-hosted runner executing fork code would be running
+arbitrary code with the project's IAM role.
+
+The webhook filters on `WORKFLOW_JOB_QUEUED`, which is the only event CodeBuild processes for a runner
+project — pull requests reach it through the workflow's own `on: pull_request` trigger, because
+queueing the job is what emits `workflow_job`. A second `WORKFLOW_NAME` filter restricts the project
+to this one workflow. GitHub routes a job to the runner by a `runs-on` label built from the project's
+physical name, so unlike the rest of the app that project is explicitly named
+(`game2048-pr-checks`); the full label is emitted as the `GitHubRunnerLabel` output. Change
+`runner_project_name` or `runner_workflow_name` and the workflow's `runs-on` and `name:` must change
+to match.
 
 ## Infrastructure tests
 

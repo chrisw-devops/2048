@@ -1,0 +1,124 @@
+# Pull request checks, run on the CodeBuild-hosted self-hosted runner defined
+# in infra/stacks/pipeline_stack.py (_add_github_actions_runner).
+#
+# Two values here are coupled to that stack and cannot be templated:
+#
+#   name     must equal DEFAULT_RUNNER_WORKFLOW_NAME. The runner project's
+#            webhook carries a WORKFLOW_NAME filter, so a mismatch means no
+#            runner is ever started and the job queues until it times out.
+#   runs-on  must embed DEFAULT_RUNNER_PROJECT_NAME. This is how GitHub routes
+#            the job to the CodeBuild runner. The pipeline stack also emits the
+#            full label as its GitHubRunnerLabel output.
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+# The runner is compute inside our own AWS account, so nothing here needs write
+# access to the repo.
+permissions:
+  contents: read
+
+# Pushing more commits to a PR supersedes the previous run. Cancelling frees
+# the CodeBuild capacity instead of paying for a result nobody will read.
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Infra checks
+    # Self-hosted runners must not execute code from forks: a fork PR would be
+    # arbitrary code running with this project's IAM role. Secrets are withheld
+    # from forks anyway, so the Kiro step could not run either.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: codebuild-game2048-pr-checks-${{ github.run_id }}-${{ github.run_attempt }}
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+
+    steps:
+      # Full history so the review step can diff against the PR base commit.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run pytest
+        run: python3 -m pytest tests -q
+
+      # CDK_CLI_VERSION comes from the runner project's environment, so the CLI
+      # pin lives only in pipeline_stack.py. Fail loudly rather than silently
+      # installing a different CLI than the pipeline uses.
+      #
+      # app.py applies the cdk-nag AWS Solutions pack during synth, so this is
+      # also the compliance gate: a new error-level finding fails the step.
+      - name: Run cdk diff
+        run: |
+          test -n "$CDK_CLI_VERSION" || {
+            echo "CDK_CLI_VERSION is unset; expected it from the CodeBuild runner project" >&2
+            exit 1
+          }
+          npm install -g "aws-cdk@$CDK_CLI_VERSION"
+          # Only the standalone stack. Diffing the pipeline stack would need the
+          # pipeline:* context values, including the connection ARN.
+          cdk diff Game2048Stack
+
+      - name: Review PR with Kiro CLI
+        if: env.KIRO_API_KEY != ''
+        working-directory: .
+        run: |
+          curl -fsSL https://cli.kiro.dev/install | bash
+          export PATH="$HOME/.local/bin:$PATH"
+          command -v kiro-cli >/dev/null || {
+            echo "kiro-cli not on PATH after install" >&2
+            exit 1
+          }
+
+          # The agent runs read-only, so hand it the diff as a file instead of
+          # expecting it to shell out to git.
+          git diff "${{ github.event.pull_request.base.sha }}" HEAD > pr.diff
+
+          cat > pr-review-prompt.txt <<'PROMPT'
+          Review this pull request. The full diff is in pr.diff at the repo
+          root. Read it first, then read the surrounding code in the files it
+          touches so you are reviewing the change in context.
+
+          This repo is a containerised 2048 game (app/) deployed to ECS Fargate
+          by an AWS CDK v2 Python app (infra/). Focus on:
+
+          1. AWS CDK best practices - L2/L3 constructs over raw Cfn resources,
+             no hardcoded physical resource names, no hardcoded account ids or
+             regions, correct removal policies, constructor props rather than
+             environment lookups, escape hatches that are justified.
+          2. Security - IAM statements broader than they need to be, wildcards
+             in Action or Resource, public network exposure, missing encryption
+             or TLS enforcement, unauthenticated endpoints, and any secret or
+             credential committed to the repo.
+          3. cdk-nag - changes likely to trip the AwsSolutions pack, and new
+             NagSuppressions whose reason string does not actually justify the
+             exception.
+
+          Group findings by severity (Critical / High / Medium / Low). For each,
+          give the file and line, why it matters, and the concrete fix. Say so
+          plainly if there is nothing worth flagging. Do not restate the diff.
+          PROMPT
+
+          # KIRO_API_KEY in the environment is what puts the CLI in headless
+          # mode. fs_read is the only trusted capability, so the agent can read
+          # and search the repo but cannot write to it or run commands.
+          kiro-cli chat --no-interactive --trust-tools=fs_read \
+            "$(cat pr-review-prompt.txt)" | tee review.md
+
+          {
+            echo "## Kiro PR review"
+            echo
+            cat review.md
+          } >> "$GITHUB_STEP_SUMMARY"

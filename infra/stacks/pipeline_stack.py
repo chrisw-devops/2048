@@ -22,12 +22,19 @@ Pipeline shape::
            post : curl the ALB URL and check the page renders
            on success: bake for `bake_period_minutes` against the service's
                        response time alarm, rolling the stage back if it fires
+
+This stack also owns a second, independent piece of CI: a CodeBuild project
+that acts as a self-hosted GitHub Actions runner for pull requests. It shares
+nothing with the pipeline above except the GitHub connection - see
+``_add_github_actions_runner``.
 """
 
-from typing import Optional
+from typing import Optional, Sequence
 
 from aws_cdk import (
     ArnFormat,
+    CfnOutput,
+    Duration,
     Environment,
     RemovalPolicy,
     Stack,
@@ -35,6 +42,7 @@ from aws_cdk import (
     aws_codebuild as codebuild,
     aws_codepipeline as codepipeline,
     aws_iam as iam,
+    aws_logs as logs,
     aws_s3 as s3,
     pipelines,
 )
@@ -55,6 +63,23 @@ DEPLOY_STAGE_NAME = "Deploy"
 # How long CodePipeline holds the Deploy stage open after its last action
 # succeeds, polling the alarm before it lets the stage close.
 DEFAULT_BAKE_PERIOD_MINUTES = 5
+
+# Physical name of the GitHub Actions runner project. GitHub routes a workflow
+# job to a CodeBuild runner by matching a label built from this exact string,
+# and that label is a literal in .github/workflows/pr-checks.yml - it cannot be
+# a CloudFormation token. So unlike everything else here, this resource is
+# explicitly named. Change it and the workflow's `runs-on` must change too.
+DEFAULT_RUNNER_PROJECT_NAME = "game2048-pr-checks"
+
+# Must match the `name:` of .github/workflows/pr-checks.yml. Used as a
+# WORKFLOW_NAME webhook filter so this project only provisions runners for
+# that one workflow, which is the workflow that runs on pull request events.
+DEFAULT_RUNNER_WORKFLOW_NAME = "PR Checks"
+
+# Stacks the runner's `cdk diff` step is allowed to read the deployed template
+# of. The Deploy stage's own stack name is appended to this at synth time.
+# `Game2048Stack` is the id app.py gives the hand-deployed copy.
+DEFAULT_DIFFABLE_STACK_NAMES = ("Game2048Stack",)
 
 
 class GameStage(Stage):
@@ -101,6 +126,10 @@ class PipelineStack(Stack):
         deployment_env: Optional[Environment] = None,
         cli_version: str = DEFAULT_CLI_VERSION,
         bake_period_minutes: int = DEFAULT_BAKE_PERIOD_MINUTES,
+        runner_project_name: str = DEFAULT_RUNNER_PROJECT_NAME,
+        runner_workflow_name: str = DEFAULT_RUNNER_WORKFLOW_NAME,
+        diffable_stack_names: Sequence[str] = DEFAULT_DIFFABLE_STACK_NAMES,
+        manage_github_source_credential: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -258,6 +287,279 @@ class PipelineStack(Stack):
         )
 
         self._suppress_pipeline_nag_findings(pipeline)
+
+        # --- PR checks runner -------------------------------------------
+        # Independent of the pipeline above: it reacts to pull requests, not
+        # to merges, and it runs GitHub Actions jobs rather than CodeBuild
+        # buildspecs.
+        self.runner_project = self._add_github_actions_runner(
+            connection_arn=connection_arn,
+            repository=repository,
+            cli_version=cli_version,
+            project_name=runner_project_name,
+            workflow_name=runner_workflow_name,
+            diffable_stack_names=[
+                *diffable_stack_names,
+                stage.service.stack_name,
+            ],
+            manage_source_credential=manage_github_source_credential,
+        )
+
+    def _add_github_actions_runner(
+        self,
+        *,
+        connection_arn: str,
+        repository: str,
+        cli_version: str,
+        project_name: str,
+        workflow_name: str,
+        diffable_stack_names: Sequence[str],
+        manage_source_credential: bool,
+    ) -> codebuild.Project:
+        """CodeBuild project that runs this repo's PR checks as a GH Actions runner.
+
+        CodeBuild can register itself as an ephemeral self-hosted runner: on a
+        ``workflow_job`` webhook it starts a container, joins it to the repo as
+        a runner, lets GitHub drive the job's steps, then throws the container
+        away. The workflow keeps its GitHub Actions syntax; only the compute
+        moves into the account.
+
+        Two things about the webhook are not negotiable:
+
+        * The filter group has to match ``WORKFLOW_JOB_QUEUED``. That is the
+          only event CodeBuild will process for a runner project - a
+          ``PULL_REQUEST_*`` filter here would just never fire a runner. Pull
+          requests are what *reaches* this project, via the ``on: pull_request``
+          trigger in the workflow: GitHub queues the job, and queueing the job
+          is what emits ``workflow_job``.
+        * The job is routed by label, and the label embeds this project's
+          physical name. Hence ``project_name`` rather than a generated one.
+
+        On top of the required event filter we add a ``WORKFLOW_NAME`` filter,
+        so only jobs belonging to ``workflow_name`` can claim this compute -
+        without it, any workflow added to the repo later could run on it. CDK
+        2.215 has no ``FilterGroup.and_workflow_name_is``, so that filter is
+        appended to the generated group with an L1 override.
+
+        Authentication reuses the pipeline's CodeConnections connection through
+        an ``AWS::CodeBuild::SourceCredential`` of type ``CODECONNECTIONS``,
+        which keeps the "no GitHub token in the account" property the pipeline
+        already has. Note that credential is an *account-level* singleton per
+        (server type, region): if CodeBuild in this account is already
+        connected to GitHub, creating it again fails, so set
+        ``manage_github_source_credential=False`` and let the project fall back
+        to the existing default connection.
+        """
+        owner, _, repo = repository.partition("/")
+        if not owner or not repo:
+            raise ValueError(
+                f"repository must be 'owner/repo', got {repository!r}"
+            )
+
+        # Own log group so the runner's logs get the same 7-day retention and
+        # teardown as the rest of the app. CodeBuild would otherwise create
+        # /aws/codebuild/<project> with no expiry.
+        log_group = logs.LogGroup(
+            self,
+            "GitHubActionsRunnerLogs",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        project = codebuild.Project(
+            self,
+            "GitHubActionsRunner",
+            project_name=project_name,
+            description=(
+                "Self-hosted GitHub Actions runner for pull request checks on "
+                f"{repository}"
+            ),
+            source=codebuild.Source.git_hub(
+                owner=owner,
+                repo=repo,
+                webhook=True,
+                webhook_filters=[
+                    codebuild.FilterGroup.in_event_of(
+                        codebuild.EventAction.WORKFLOW_JOB_QUEUED
+                    )
+                ],
+            ),
+            # ARM Graviton compute. Also keeps the runner on the same
+            # architecture as the game image, so anything the workflow does
+            # with the Docker build context behaves the same way the asset
+            # publishing project does.
+            environment=codebuild.BuildEnvironment(
+                build_image=codebuild.LinuxArmBuildImage.AMAZON_LINUX_2023_STANDARD_3_0,
+                compute_type=codebuild.ComputeType.SMALL,
+            ),
+            environment_variables={
+                # Read by the workflow so the pinned CLI version lives in one
+                # place instead of being duplicated in the YAML.
+                "CDK_CLI_VERSION": codebuild.BuildEnvironmentVariable(
+                    value=cli_version
+                ),
+            },
+            timeout=Duration.minutes(30),
+            queued_timeout=Duration.minutes(15),
+            logging=codebuild.LoggingOptions(
+                cloud_watch=codebuild.CloudWatchLoggingOptions(
+                    log_group=log_group
+                )
+            ),
+            # Ignored for runner builds - CodeBuild replaces the build phase
+            # with the runner agent. Present so a manual "Start build" fails
+            # loudly instead of hunting for a buildspec.yml that isn't there.
+            build_spec=codebuild.BuildSpec.from_object(
+                {
+                    "version": "0.2",
+                    "phases": {
+                        "build": {
+                            "commands": [
+                                'echo "This project only runs GitHub Actions'
+                                ' workflow jobs." && exit 1'
+                            ]
+                        }
+                    },
+                }
+            ),
+        )
+
+        cfn_project = project.node.default_child
+
+        # Narrow the generated filter group to this one workflow. Index 0 is
+        # the EVENT/WORKFLOW_JOB_QUEUED filter CDK emitted above; appending at
+        # index 1 ANDs the two together within the same group.
+        cfn_project.add_property_override(
+            "Triggers.FilterGroups.0.1",
+            {"Type": "WORKFLOW_NAME", "Pattern": workflow_name},
+        )
+
+        if manage_source_credential:
+            credential = codebuild.CfnSourceCredential(
+                self,
+                "GitHubRunnerSourceCredential",
+                server_type="GITHUB",
+                auth_type="CODECONNECTIONS",
+                # For CODECONNECTIONS the token field carries the connection
+                # ARN, not a secret.
+                token=connection_arn,
+            )
+            # Point the project at that connection explicitly rather than
+            # relying on whichever GitHub credential the account defaults to.
+            cfn_project.add_property_override(
+                "Source.Auth",
+                {"Type": "CODECONNECTIONS", "Resource": connection_arn},
+            )
+            # The webhook is created as part of the project, so the credential
+            # has to exist first.
+            cfn_project.add_dependency(credential)
+
+        # --- Runner permissions ------------------------------------------
+        # The workflow's `cdk diff` step compares the synthesized template
+        # against what is deployed, which is a read of the live stack. Scoped
+        # to the stacks this repo owns; the trailing /* is the stack id suffix
+        # CloudFormation generates.
+        project.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "cloudformation:DescribeStacks",
+                    "cloudformation:GetTemplate",
+                ],
+                resources=[
+                    self.format_arn(
+                        service="cloudformation",
+                        resource="stack",
+                        resource_name=f"{name}/*",
+                        arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+                    )
+                    for name in diffable_stack_names
+                ],
+            )
+        )
+
+        # Context lookups during synth (the VPC's availability zones) go
+        # through the bootstrap lookup role. cdk.context.json usually has them
+        # cached, but a cache miss should not turn into a confusing failure.
+        # The bootstrap qualifier is not known here, hence the wildcard.
+        project.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["sts:AssumeRole"],
+                resources=[
+                    self.format_arn(
+                        service="iam",
+                        region="",
+                        resource="role",
+                        resource_name=(
+                            f"cdk-*-lookup-role-{self.account}-{self.region}"
+                        ),
+                    )
+                ],
+            )
+        )
+
+        self._suppress_runner_nag_findings(project)
+
+        CfnOutput(
+            self,
+            "GitHubRunnerProjectName",
+            value=project_name,
+            description=(
+                "CodeBuild project backing the self-hosted GitHub Actions "
+                "runner for pull request checks"
+            ),
+        )
+        CfnOutput(
+            self,
+            "GitHubRunnerLabel",
+            # Literal GitHub Actions expressions, not CDK tokens - this is the
+            # `runs-on` value the workflow has to use.
+            value=(
+                f"codebuild-{project_name}-"
+                "${{ github.run_id }}-${{ github.run_attempt }}"
+            ),
+            description=(
+                "runs-on label that routes a workflow job to this runner"
+            ),
+        )
+
+        return project
+
+    @staticmethod
+    def _suppress_runner_nag_findings(project: codebuild.Project) -> None:
+        """cdk-nag exceptions for the GitHub Actions runner project.
+
+        Same two rules the pipeline's own CodeBuild projects hit, for the same
+        reasons - this project is just outside the ``CodePipeline`` subtree the
+        other suppressions cover.
+        """
+        NagSuppressions.add_resource_suppressions(
+            project,
+            [
+                {
+                    "id": "AwsSolutions-IAM5",
+                    "reason": (
+                        "Wildcards are either CDK-generated for the project's "
+                        "own resources (log streams under its log group, "
+                        "codebuild report groups named <project>-*) or "
+                        "unavoidable: CloudFormation stack ARNs end in a "
+                        "generated id suffix, and the CDK bootstrap lookup "
+                        "role name embeds a qualifier this stack does not "
+                        "know. Both are still scoped to named stacks and to "
+                        "this account and region."
+                    ),
+                },
+                {
+                    "id": "AwsSolutions-CB4",
+                    "reason": (
+                        "The project produces no build artifacts (it only "
+                        "hosts GitHub Actions runners), so the default "
+                        "S3-managed encryption applies to nothing that needs "
+                        "a customer managed KMS key."
+                    ),
+                },
+            ],
+            apply_to_children=True,
+        )
 
     def _add_bake_period_rollback(
         self,
