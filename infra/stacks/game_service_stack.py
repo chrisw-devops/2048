@@ -15,7 +15,9 @@ from aws_cdk import (
     aws_ecs as ecs,
     aws_ecs_patterns as ecs_patterns,
     aws_logs as logs,
+    aws_s3 as s3,
 )
+from cdk_nag import NagSuppressions
 from constructs import Construct
 
 
@@ -58,6 +60,20 @@ class GameServiceStack(Stack):
                     cidr_mask=24,
                 ),
             ],
+        )
+
+        # VPC Flow Logs to CloudWatch (AwsSolutions-VPC7). Short retention and
+        # DESTROY keep this demo stack cheap and fully tearable-down.
+        flow_log_group = logs.LogGroup(
+            self,
+            "VpcFlowLogs",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        vpc.add_flow_log(
+            "FlowLog",
+            destination=ec2.FlowLogDestination.to_cloud_watch_logs(flow_log_group),
+            traffic_type=ec2.FlowLogTrafficType.ALL,
         )
 
         cluster = ecs.Cluster(
@@ -112,6 +128,77 @@ class GameServiceStack(Stack):
                     log_group=log_group,
                 ),
             ),
+        )
+
+        # --- ALB access logs (AwsSolutions-ELB2) -----------------------
+        # ALB log delivery only supports SSE-S3, so the bucket cannot use a
+        # KMS key. Server access logging targets the bucket itself with a
+        # separate prefix, which satisfies AwsSolutions-S1 without needing a
+        # second bucket. RETAIN because a bucket with objects in it blocks
+        # `cdk destroy`; the lifecycle rule keeps it from growing unbounded.
+        access_logs_bucket = s3.Bucket(
+            self,
+            "AlbAccessLogs",
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            server_access_logs_prefix="s3-access-logs/",
+            lifecycle_rules=[
+                s3.LifecycleRule(
+                    id="ExpireLogs",
+                    expiration=Duration.days(30),
+                    abort_incomplete_multipart_upload_after=Duration.days(7),
+                )
+            ],
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        service.load_balancer.log_access_logs(access_logs_bucket, prefix="alb")
+
+        # --- cdk-nag suppressions --------------------------------------
+        # AwsSolutions-EC23: the ALB is intentionally internet-facing, so its
+        # security group has to accept 0.0.0.0/0 on the listener port. The
+        # ingress is not a wide port range - CDK opens only port 80 (the
+        # listener port); tasks are reachable only from this security group.
+        NagSuppressions.add_resource_suppressions(
+            service.load_balancer.connections.security_groups[0],
+            [
+                {
+                    "id": "AwsSolutions-EC23",
+                    "reason": (
+                        "Public game endpoint. The ALB is internet-facing by "
+                        "design and its security group only opens the HTTP "
+                        "listener port (80) to 0.0.0.0/0, not a port range. "
+                        "Tasks sit in private subnets and only accept traffic "
+                        "from this security group."
+                    ),
+                }
+            ],
+            apply_to_children=True,
+        )
+
+        # AwsSolutions-IAM5[Resource::*]: the CDK-generated task execution
+        # role needs ecr:GetAuthorizationToken, which AWS only supports on
+        # "*" - the token is account/region scoped, not repository scoped, so
+        # there is no ARN to narrow it to. The image pull and log write
+        # statements in the same policy are already scoped to the asset
+        # repository and this stack's log group.
+        # https://docs.aws.amazon.com/AmazonECR/latest/userguide/security_iam_id-based-policy-examples.html
+        NagSuppressions.add_resource_suppressions(
+            service.task_definition.execution_role,
+            [
+                {
+                    "id": "AwsSolutions-IAM5",
+                    "reason": (
+                        "ecr:GetAuthorizationToken cannot be scoped to a "
+                        "resource ARN; AWS requires '*' for that action. It is "
+                        "part of the CDK-managed execution role policy that "
+                        "otherwise scopes ECR pulls to the asset repository "
+                        "and logs to this stack's log group."
+                    ),
+                    "appliesTo": ["Resource::*"],
+                }
+            ],
+            apply_to_children=True,
         )
 
         # nginx serves the game at the root path.

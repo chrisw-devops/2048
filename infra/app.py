@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 
 import aws_cdk as cdk
+from cdk_nag import AwsSolutionsChecks
 
 from stacks.game_service_stack import GameServiceStack
 
@@ -33,5 +34,10 @@ GameServiceStack(
 )
 
 cdk.Tags.of(app).add("Project", "2048-ecs-demo")
+
+# cdk-nag: validate every stack in the app against the AWS Solutions rule pack.
+# Applied at the App scope so it covers any stack added later. Findings are
+# reported as annotations during synth; errors fail the synth.
+cdk.Aspects.of(app).add(AwsSolutionsChecks(verbose=True))
 
 app.synth()

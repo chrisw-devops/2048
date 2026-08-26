@@ -25,9 +25,9 @@
 │           ├── bind_polyfill.js
 │           └── classlist_polyfill.js
 └── infra/                  # AWS CDK app (Python) — deploys app/ to ECS Fargate
-    ├── app.py              # CDK entry point; instantiates Game2048Stack
+    ├── app.py              # CDK entry point; instantiates Game2048Stack, applies cdk-nag Aspect
     ├── cdk.json            # CDK Toolkit config ("app": "python3 app.py")
-    ├── requirements.txt    # aws-cdk-lib, constructs
+    ├── requirements.txt    # aws-cdk-lib, constructs, cdk-nag
     ├── requirements-dev.txt
     ├── .gitignore          # ignores .venv, cdk.out, __pycache__
     ├── .venv/              # local virtualenv (not committed)
@@ -54,3 +54,5 @@
 - The Docker build context is passed into the stack as the `docker_context_path` prop from `app.py`, resolved from the repo root via `pathlib`. Don't hardcode relative paths inside the stack, they break when `cdk` runs from a different cwd
 - Tunables (`cpu`, `memory_limit_mib`, `desired_count`, `container_port`, `max_azs`, `nat_gateways`) are keyword-only constructor props with defaults, not environment variable lookups
 - `app/` is the Docker build context, so anything the image needs must live under `app/`. The `Dockerfile` `COPY game/ ...` path is relative to `app/`
+- App-wide concerns (tags, cdk-nag Aspects) are applied in `app.py` against the `App` scope, not inside individual stacks, so they cover any stack added later
+- cdk-nag rule suppressions belong next to the resource they excuse, via `NagSuppressions` in `game_service_stack.py` — not as blanket stack-level suppressions in `app.py`

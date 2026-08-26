@@ -1,2 +1,5 @@
 aws-cdk-lib==2.215.0
 constructs>=10.0.0,<11.0.0
+# cdk-nag 2.x exposes rule packs as CDK Aspects. v3 replaced that with the
+# Validations plugin API, so stay on 2.x while the app applies it as an Aspect.
+cdk-nag==2.38.2

@@ -18,12 +18,31 @@ A containerized version of the classic 2048 game, deployed to Amazon ECS Fargate
 - An ECS cluster with Container Insights enabled
 - A Fargate service (2 tasks, 256 CPU / 512 MiB) behind an internet-facing Application Load Balancer
 - CPU target-tracking auto scaling (2–6 tasks) and a deployment circuit breaker with rollback
-- A CloudWatch log group with 7-day retention
+- CloudWatch log groups (7-day retention) for the container logs and for VPC flow logs
+- An S3 bucket for ALB access logs (SSE-S3, public access blocked, 30-day expiry)
 
 The ALB URL is emitted as the `GameUrl` stack output.
 
 > The listener is plain **HTTP on port 80** with no TLS. For anything beyond a demo, attach an
 > ACM certificate and set `redirect_http=True` on the service.
+
+## Compliance checks
+
+`infra/app.py` applies [cdk-nag](https://github.com/cdklabs/cdk-nag)'s AWS Solutions rule pack as a
+CDK Aspect at App scope, so every stack is checked on synth. A CSV report lands in
+`cdk.out/AwsSolutions--Game2048Stack-NagReport.csv`.
+
+> **`cdk synth` currently fails.** One unresolved error-level finding remains: a wildcard
+> resource in the CDK-generated task execution role (`AwsSolutions-IAM5`). It is a suppression
+> candidate rather than a code fix — acknowledge it with `NagSuppressions` and a reason before
+> deploying.
+
+`AwsSolutions-EC23` (ALB security group open to `0.0.0.0/0`) is suppressed in
+`game_service_stack.py`: the load balancer is internet-facing by design, and only the port-80
+listener is opened — the task security group accepts traffic from the ALB group alone.
+
+cdk-nag is pinned to the 2.x line because that is where rule packs are Aspects — v3 replaced the
+Aspect model with the `Validations.of(app).addPlugins(...)` plugin API.
 
 ## Run the game locally
 
@@ -43,11 +62,12 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 cdk bootstrap        # once per account/region
-cdk synth            # validate — writes cdk.out/
+cdk synth            # validate — writes cdk.out/, runs cdk-nag (see above)
 cdk deploy
 ```
 
-Tear down with `cdk destroy`.
+Tear down with `cdk destroy`. The ALB access log bucket is retained on purpose (a non-empty bucket
+blocks the delete), so remove it by hand afterwards if you don't want it.
 
 ## Credits
 
