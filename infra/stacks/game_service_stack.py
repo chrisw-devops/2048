@@ -17,6 +17,7 @@ from aws_cdk import (
     aws_ecr_assets as ecr_assets,
     aws_ecs as ecs,
     aws_ecs_patterns as ecs_patterns,
+    aws_iam as iam,
     aws_logs as logs,
     aws_s3 as s3,
 )
