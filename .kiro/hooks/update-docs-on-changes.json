@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Update Steering & README on Code Changes",
+      "trigger": "Stop",
+      "description": "After each agent turn, checks if code was changed and updates .kiro/steering files and README.md to keep them in sync with the codebase.",
+      "action": {
+        "type": "agent",
+        "prompt": "Check whether this session made code changes (edits/creates/deletes to files under game/ or Dockerfile, etc.). If so:\n1. Review the changes and determine if they affect project structure, tech stack, conventions, or product behavior described in .kiro/steering/structure.md, tech.md, or product.md. Update only the sections that are now inaccurate or incomplete — keep edits minimal and factual, don't rewrite unrelated content.\n2. Review README.md and update it if the changes affect setup instructions, features, usage, or anything else it documents.\n3. If no code changes were made this session, or the existing docs are already accurate, do nothing and don't mention it.\nDo not create new steering files or README sections unless the change genuinely introduces something not covered by the existing structure."
+      }
+    }
+  ]
+}
