@@ -16,7 +16,7 @@ A containerized version of the classic 2048 game, deployed to Amazon ECS Fargate
 
 - A VPC across 2 AZs — public subnets for the load balancer, private-with-egress subnets for the tasks (1 NAT gateway)
 - An ECS cluster with Container Insights enabled
-- A Fargate service (2 tasks, 256 CPU / 512 MiB) behind an internet-facing Application Load Balancer
+- A Fargate service (2 tasks, 256 CPU / 512 MiB, ARM64/Graviton) behind an internet-facing Application Load Balancer
 - CPU target-tracking auto scaling (2–6 tasks) and a deployment circuit breaker with rollback
 - CloudWatch log groups (7-day retention) for the container logs and for VPC flow logs
 - An S3 bucket for ALB access logs (SSE-S3, public access blocked, 30-day expiry)
@@ -76,6 +76,11 @@ docker build -t 2048 app && docker run -p 8080:80 2048
 ## Deploy
 
 Prerequisites: CDK CLI (`npm i -g aws-cdk`), Python 3.9+, Docker running, AWS credentials.
+
+The image is built for `linux/arm64` to match the ARM64 task platform, so it builds natively on
+Apple Silicon. On an x86 machine the build runs under emulation (needs QEMU/binfmt, which Docker
+Desktop ships). If you switch one of the two, switch both — `DockerImageAsset`'s `platform` and the
+service's `RuntimePlatform` `cpu_architecture` in `infra/stacks/game_service_stack.py`.
 
 ```bash
 cd infra

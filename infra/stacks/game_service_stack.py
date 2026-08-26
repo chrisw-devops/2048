@@ -85,13 +85,14 @@ class GameServiceStack(Stack):
 
         # --- Container image -------------------------------------------
         # Built from app/Dockerfile at synth time. Platform is pinned to
-        # linux/amd64 so the image still runs on X86_64 Fargate when it is
-        # built on an arm64 workstation.
+        # linux/arm64 to match the ARM64 Fargate runtime platform below, so
+        # the build is native on an arm64 workstation (no emulation, and no
+        # buildx cross-platform output requirement).
         image_asset = ecr_assets.DockerImageAsset(
             self,
             "GameImage",
             directory=docker_context_path,
-            platform=ecr_assets.Platform.LINUX_AMD64,
+            platform=ecr_assets.Platform.LINUX_ARM64,
         )
 
         log_group = logs.LogGroup(
@@ -116,7 +117,7 @@ class GameServiceStack(Stack):
                 subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
             ),
             runtime_platform=ecs.RuntimePlatform(
-                cpu_architecture=ecs.CpuArchitecture.X86_64,
+                cpu_architecture=ecs.CpuArchitecture.ARM64,
                 operating_system_family=ecs.OperatingSystemFamily.LINUX,
             ),
             circuit_breaker=ecs.DeploymentCircuitBreaker(enable=True, rollback=True),
