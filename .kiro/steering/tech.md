@@ -43,6 +43,13 @@
 - `AwsSolutions-ELB2` is resolved: the ALB writes access logs to the `AlbAccessLogs` S3 bucket. That bucket is itself clean across `S1`, `S2`, `S5` and `S10`
 - Note the pack does not flag the plain-HTTP listener; `AwsSolutions-ELB1`/`ELB5` only cover classic ELBs
 
+## Infrastructure tests (`infra/tests/`)
+
+- pytest, pinned at `pytest==6.2.5` in `infra/requirements-dev.txt` (not installed by `requirements.txt`). Works on Python 3.13
+- `tests/test_game_service_stack.py` asserts against the synthesized CloudFormation template using `aws_cdk.assertions.Template` / `Match`: internet-facing application ALB, single Fargate service with `DesiredCount` 2, and container port 80 across the task definition, listener, target group and service registration
+- Synth-only — no AWS credentials and no Docker daemon needed. `DockerImageAsset` just stages the build context at synth time; the image is built by the CDK CLI at deploy time
+- cdk-nag is not applied in tests; it stays a synth-time concern in `app.py`
+
 ## Common Commands
 
 Serve the game locally without Docker:
@@ -68,4 +75,10 @@ cdk deploy                         # builds + pushes the image, then deploys
 cdk destroy
 ```
 
-There are no test suites, linters, or CI configs in this repo.
+Infrastructure tests (from `infra/`):
+```bash
+pip install -r requirements-dev.txt   # pytest, pinned in requirements-dev.txt
+python3 -m pytest tests -q
+```
+
+There are no tests for the game code, and no linters or CI configs in this repo.

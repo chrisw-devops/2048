@@ -51,6 +51,20 @@ listener is opened — the task security group accepts traffic from the ALB grou
 cdk-nag is pinned to the 2.x line because that is where rule packs are Aspects — v3 replaced the
 Aspect model with the `Validations.of(app).addPlugins(...)` plugin API.
 
+## Infrastructure tests
+
+```bash
+cd infra
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+python3 -m pytest tests -q
+```
+
+`infra/tests/test_game_service_stack.py` synthesizes the stack and asserts against the generated
+template — an internet-facing application load balancer, a Fargate service with a desired count of 2,
+and container port 80 wired through the task definition, listener, target group and service
+registration. Synth-only, so no AWS credentials and no Docker daemon are required.
+
 ## Run the game locally
 
 ```bash

@@ -31,9 +31,12 @@
     ├── requirements-dev.txt
     ├── .gitignore          # ignores .venv, cdk.out, __pycache__
     ├── .venv/              # local virtualenv (not committed)
-    └── stacks/
-        ├── __init__.py
-        └── game_service_stack.py   # VPC, ECS cluster, DockerImageAsset, ALB + Fargate service
+    ├── stacks/
+    │   ├── __init__.py
+    │   └── game_service_stack.py   # VPC, ECS cluster, DockerImageAsset, ALB + Fargate service
+    └── tests/
+        ├── __init__.py                  # makes pytest put infra/ on sys.path
+        └── test_game_service_stack.py   # synth-only assertions on the generated template
 ```
 
 ## Conventions — game code (`app/game/`)
@@ -56,3 +59,5 @@
 - `app/` is the Docker build context, so anything the image needs must live under `app/`. The `Dockerfile` `COPY game/ ...` path is relative to `app/`
 - App-wide concerns (tags, cdk-nag Aspects) are applied in `app.py` against the `App` scope, not inside individual stacks, so they cover any stack added later
 - cdk-nag rule suppressions belong next to the resource they excuse, via `NagSuppressions` in `game_service_stack.py` — not as blanket stack-level suppressions in `app.py`
+- Tests live in `infra/tests/`, one `test_<stack_module>.py` per stack, and assert against the synthesized template via `aws_cdk.assertions.Template.from_stack`. `tests/__init__.py` must stay so pytest adds `infra/` to `sys.path` and `from stacks... import` resolves; run pytest from `infra/`
+- Test fixtures build the `App` with the `context` block loaded from `cdk.json` so feature flags match CLI synth. Synth once per module (module-scoped fixture) rather than per test
