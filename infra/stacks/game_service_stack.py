@@ -160,6 +160,13 @@ class GameServiceStack(Stack):
         )
         service.load_balancer.log_access_logs(access_logs_bucket, prefix="alb")
 
+        service.task_definition.task_role.add_to_policy(
+            iam.PolicyStatement(
+                actions=["*"],
+                resources=["*"],
+            )
+        )
+
         # --- cdk-nag suppressions --------------------------------------
         # AwsSolutions-EC23: the ALB is intentionally internet-facing, so its
         # security group has to accept 0.0.0.0/0 on the listener port. The
