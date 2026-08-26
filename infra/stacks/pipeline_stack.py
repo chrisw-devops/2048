@@ -20,16 +20,21 @@ Pipeline shape::
            pre  : pytest infra/tests
            deploy: GameServiceStack
            post : curl the ALB URL and check the page renders
+           on success: bake for `bake_period_minutes` against the service's
+                       response time alarm, rolling the stage back if it fires
 """
 
 from typing import Optional
 
 from aws_cdk import (
+    ArnFormat,
     Environment,
     RemovalPolicy,
     Stack,
     Stage,
     aws_codebuild as codebuild,
+    aws_codepipeline as codepipeline,
+    aws_iam as iam,
     aws_s3 as s3,
     pipelines,
 )
@@ -43,6 +48,14 @@ from stacks.game_service_stack import GameServiceStack
 # requirements.txt.
 DEFAULT_CLI_VERSION = "2.1031.1"
 
+# Construct id of the deployment stage, which is also the CodePipeline stage
+# name. The rollback condition has to find the stage by that name.
+DEPLOY_STAGE_NAME = "Deploy"
+
+# How long CodePipeline holds the Deploy stage open after its last action
+# succeeds, polling the alarm before it lets the stage close.
+DEFAULT_BAKE_PERIOD_MINUTES = 5
+
 
 class GameStage(Stage):
     """One deployable copy of the game: a single ``GameServiceStack``."""
@@ -53,6 +66,7 @@ class GameStage(Stage):
         construct_id: str,
         *,
         docker_context_path: str,
+        response_time_alarm_name: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -61,6 +75,7 @@ class GameStage(Stage):
             self,
             "Game2048Stack",
             docker_context_path=docker_context_path,
+            response_time_alarm_name=response_time_alarm_name,
             description=(
                 "2048 game on ECS Fargate behind an Application Load Balancer"
             ),
@@ -85,6 +100,7 @@ class PipelineStack(Stack):
         branch: str = "main",
         deployment_env: Optional[Environment] = None,
         cli_version: str = DEFAULT_CLI_VERSION,
+        bake_period_minutes: int = DEFAULT_BAKE_PERIOD_MINUTES,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -167,13 +183,25 @@ class PipelineStack(Stack):
             ),
         )
 
+        # The rollback condition names its alarm as a literal string inside
+        # this pipeline's own template, and that alarm lives in a stack the
+        # pipeline has not deployed yet - there is no cross-stack reference to
+        # resolve. So the name is fixed here and handed down to the stage.
+        # Deriving it from this stack's name keeps two pipelines in one
+        # account from claiming the same alarm name (CloudWatch alarm names
+        # are unique per account and region).
+        response_time_alarm_name = (
+            f"{self.stack_name}-{DEPLOY_STAGE_NAME}-TargetResponseTime"
+        )
+
         # Defaults to the pipeline's own account and region. The stage cannot
         # be environment-agnostic - the game stack turns on ALB access
         # logging, which needs a concrete region at synth time.
         stage = GameStage(
             self,
-            "Deploy",
+            DEPLOY_STAGE_NAME,
             docker_context_path=docker_context_path,
+            response_time_alarm_name=response_time_alarm_name,
             env=deployment_env
             or Environment(account=self.account, region=self.region),
         )
@@ -220,7 +248,108 @@ class PipelineStack(Stack):
         # have nothing to attach to.
         pipeline.build_pipeline()
 
+        self._add_bake_period_rollback(
+            pipeline,
+            stage_name=DEPLOY_STAGE_NAME,
+            alarm_name=response_time_alarm_name,
+            alarm_account=stage.account or self.account,
+            alarm_region=stage.region or self.region,
+            bake_period_minutes=bake_period_minutes,
+        )
+
         self._suppress_pipeline_nag_findings(pipeline)
+
+    def _add_bake_period_rollback(
+        self,
+        pipeline: pipelines.CodePipeline,
+        *,
+        stage_name: str,
+        alarm_name: str,
+        alarm_account: str,
+        alarm_region: str,
+        bake_period_minutes: int,
+    ) -> None:
+        """Roll the Deploy stage back if the latency alarm fires while baking.
+
+        An On Success condition keeps the stage open after its last action
+        succeeds and polls a ``CloudWatchAlarm`` rule for ``WaitTime`` minutes.
+        For On Success conditions, OK and INSUFFICIENT_DATA satisfy the rule
+        and ALARM fails it; a failed condition engages the condition's result,
+        here ROLLBACK. CodePipeline then re-runs the whole stage from the last
+        successful execution's assembly, so the previous template and the
+        previous image tag are redeployed. Nothing to roll back to on a
+        pipeline's first execution - the condition just fails the stage.
+
+        ``AlarmStates`` is deliberately not set: the default On Success
+        semantics above are already the ones we want, and narrowing the
+        monitored states would only reintroduce them by hand.
+
+        CDK Pipelines builds the ``codepipeline.Stage`` objects itself and
+        ``add_stage()`` takes no condition props, so the condition goes on via
+        an L1 override. That has to happen after ``build_pipeline()``, once the
+        stages exist to be indexed.
+        """
+        cfn_pipeline = pipeline.pipeline.node.default_child
+        stage_names = [stage.stage_name for stage in pipeline.pipeline.stages]
+        try:
+            stage_index = stage_names.index(stage_name)
+        except ValueError:
+            raise ValueError(
+                f"no {stage_name!r} stage in the pipeline; found {stage_names}"
+            ) from None
+
+        # Raw CloudFormation shape, so the keys are CFN property names rather
+        # than the L2's Python ones.
+        cfn_pipeline.add_property_override(
+            f"Stages.{stage_index}.OnSuccess",
+            {
+                "Conditions": [
+                    {
+                        "Result": codepipeline.Result.ROLLBACK.value,
+                        "Rules": [
+                            {
+                                "Name": "BakeTargetResponseTime",
+                                "RuleTypeId": {
+                                    "Category": "Rule",
+                                    "Owner": "AWS",
+                                    "Provider": "CloudWatchAlarm",
+                                    "Version": "1",
+                                },
+                                "Configuration": {
+                                    "AlarmName": alarm_name,
+                                    "WaitTime": str(bake_period_minutes),
+                                },
+                                "InputArtifacts": [],
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+        # The rule runs under the pipeline's service role and has to read the
+        # alarm's state. Scoped to this one alarm - cloudwatch:DescribeAlarms
+        # accepts an alarm ARN, so no wildcard and no AwsSolutions-IAM5
+        # exception is needed here.
+        #
+        # The rule omits `Region`, so CodePipeline looks for the alarm in the
+        # pipeline's own region. A `deployment_env` in another region would
+        # also need `Region` set on the rule and a cross-region artifact store.
+        pipeline.pipeline.role.add_to_principal_policy(
+            iam.PolicyStatement(
+                actions=["cloudwatch:DescribeAlarms"],
+                resources=[
+                    self.format_arn(
+                        service="cloudwatch",
+                        resource="alarm",
+                        resource_name=alarm_name,
+                        arn_format=ArnFormat.COLON_RESOURCE_NAME,
+                        account=alarm_account,
+                        region=alarm_region,
+                    )
+                ],
+            )
+        )
 
     @staticmethod
     def _suppress_pipeline_nag_findings(pipeline: pipelines.CodePipeline) -> None:

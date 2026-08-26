@@ -5,11 +5,14 @@ The container image is built locally and published to the CDK bootstrap ECR
 repository via ``DockerImageAsset`` - no pre-created ECR repository is needed.
 """
 
+from typing import Optional
+
 from aws_cdk import (
     CfnOutput,
     Duration,
     RemovalPolicy,
     Stack,
+    aws_cloudwatch as cloudwatch,
     aws_ec2 as ec2,
     aws_ecr_assets as ecr_assets,
     aws_ecs as ecs,
@@ -36,6 +39,8 @@ class GameServiceStack(Stack):
         memory_limit_mib: int = 512,
         max_azs: int = 2,
         nat_gateways: int = 1,
+        response_time_threshold_seconds: float = 1.0,
+        response_time_alarm_name: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -215,6 +220,43 @@ class GameServiceStack(Stack):
             "deregistration_delay.timeout_seconds", "15"
         )
 
+        # --- Latency alarm ---------------------------------------------
+        # The health signal the pipeline bakes against. A CloudWatchAlarm
+        # condition on the Deploy stage watches this alarm for a few minutes
+        # after the deployment and rolls the stage back if it goes to ALARM,
+        # which catches a release that comes up healthy but serves slowly -
+        # something the ECS deployment circuit breaker above cannot see,
+        # because those tasks do pass their health check.
+        #
+        # p95 rather than Average so a slow tail is not averaged away by fast
+        # responses. A one-minute period with two breaching datapoints means
+        # the alarm can fire inside a five-minute bake window instead of
+        # sitting in INSUFFICIENT_DATA until after it closes.
+        #
+        # NOT_BREACHING because the ALB emits no TargetResponseTime datapoints
+        # when nothing is being requested; an idle service must not read as a
+        # regression.
+        self.response_time_alarm = cloudwatch.Alarm(
+            self,
+            "TargetResponseTimeAlarm",
+            alarm_name=response_time_alarm_name,
+            alarm_description=(
+                "ALB p95 target response time for the 2048 game is above "
+                f"{response_time_threshold_seconds}s"
+            ),
+            metric=service.load_balancer.metrics.target_response_time(
+                period=Duration.minutes(1),
+                statistic="p95",
+            ),
+            threshold=response_time_threshold_seconds,
+            comparison_operator=(
+                cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD
+            ),
+            evaluation_periods=2,
+            datapoints_to_alarm=2,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+
         scaling = service.service.auto_scale_task_count(
             min_capacity=desired_count,
             max_capacity=desired_count * 3,
@@ -233,6 +275,14 @@ class GameServiceStack(Stack):
             "GameUrl",
             value=f"http://{service.load_balancer.load_balancer_dns_name}",
             description="Public URL of the 2048 game",
+        )
+        CfnOutput(
+            self,
+            "ResponseTimeAlarmName",
+            value=self.response_time_alarm.alarm_name,
+            description=(
+                "CloudWatch alarm the pipeline's Deploy stage bakes against"
+            ),
         )
         CfnOutput(
             self,

@@ -18,6 +18,7 @@ A containerized version of the classic 2048 game, deployed to Amazon ECS Fargate
 - An ECS cluster with Container Insights enabled
 - A Fargate service (2 tasks, 256 CPU / 512 MiB, ARM64/Graviton) behind an internet-facing Application Load Balancer
 - CPU target-tracking auto scaling (2–6 tasks) and a deployment circuit breaker with rollback
+- A CloudWatch alarm on the load balancer's p95 `TargetResponseTime` (breaching above 1s), used as the health signal the pipeline bakes against
 - CloudWatch log groups (7-day retention) for the container logs and for VPC flow logs
 - An S3 bucket for ALB access logs (SSE-S3, public access blocked, 30-day expiry)
 
@@ -68,10 +69,30 @@ Build/Synth     pip install -r infra/requirements.txt && cdk synth
 UpdatePipeline  self mutation
 Assets          builds app/Dockerfile on an ARM CodeBuild host, pushes to the bootstrap ECR repo
 Deploy          pytest  ->  Deploy-Game2048Stack  ->  smoke test (curl the ALB URL)
+                then bake 5 min against the response time alarm, rolling back if it fires
 ```
 
 The smoke test reads the ALB URL from the stack's `GameUrl` output, polls it until it answers, and
 checks the page renders. The pre-deploy step runs the same `infra/tests` suite you can run locally.
+
+### Bake period and automatic rollback
+
+Once the smoke test passes, an [On Success condition](https://docs.aws.amazon.com/codepipeline/latest/userguide/concepts-how-it-works-conditions.html)
+holds the Deploy stage open for 5 minutes and polls the response time alarm with a managed
+`CloudWatchAlarm` rule. `OK` and `INSUFFICIENT_DATA` let the stage close; `ALARM` fails the condition,
+whose result is `ROLLBACK` — CodePipeline re-runs the whole stage from the last successful execution,
+redeploying the previous template and image tag.
+
+This covers a different failure than the ECS deployment circuit breaker. The circuit breaker catches
+tasks that never pass their health check; the bake period catches a release that comes up healthy but
+serves slowly. There is nothing to roll back to on the pipeline's first execution, so the condition
+just fails the stage there.
+
+Because the rule names its alarm as a literal string in the pipeline's own template, the alarm name
+is fixed by `PipelineStack` (`<pipeline-stack>-Deploy-TargetResponseTime`) and passed down into the
+stage. A standalone `Game2048Stack` leaves the name for CDK to generate. Tune the window and the
+threshold via `bake_period_minutes` on `PipelineStack` and `response_time_threshold_seconds` on
+`GameServiceStack`.
 
 Create and authorize the connection first — a new one stays `PENDING` until you finish the handshake
 in the console, and CDK cannot do that for you:
