@@ -2,30 +2,41 @@
 
 ```
 2048/
-├── Dockerfile              # nginx:alpine image serving game/ on port 80
 ├── README.md
-└── game/                   # everything served to the browser lives here
-    ├── index.html          # entry point; loads all scripts/styles
-    ├── favicon.ico
-    ├── meta/                # apple touch icons / startup images
-    ├── style/
-    │   ├── main.scss        # source styles (partials via helpers.scss)
-    │   ├── main.css         # compiled output, checked into git
-    │   └── fonts/           # Clear Sans webfont + its own css
-    └── js/
-        ├── application.js              # bootstraps GameManager on load
-        ├── game_manager.js             # core game logic/state, move & merge rules
-        ├── grid.js                     # grid data structure (cells, positions)
-        ├── tile.js                     # tile model (position, value)
-        ├── html_actuator.js            # DOM rendering of grid/tiles/score/messages
-        ├── keyboard_input_manager.js   # input handling: keyboard, touch/swipe, restart/retry buttons
-        ├── local_storage_manager.js    # persistence of game state, score, best score
-        ├── animframe_polyfill.js
-        ├── bind_polyfill.js
-        └── classlist_polyfill.js
+├── app/                    # the deployable container: everything served to the browser
+│   ├── Dockerfile          # nginx:alpine image serving game/ on port 80
+│   └── game/
+│       ├── index.html      # entry point; loads all scripts/styles
+│       ├── favicon.ico
+│       ├── meta/           # apple touch icons / startup images
+│       ├── style/
+│       │   ├── main.scss   # source styles (partials via helpers.scss)
+│       │   ├── main.css    # compiled output, checked into git
+│       │   └── fonts/      # Clear Sans webfont + its own css
+│       └── js/
+│           ├── application.js              # bootstraps GameManager on load
+│           ├── game_manager.js             # core game logic/state, move & merge rules
+│           ├── grid.js                     # grid data structure (cells, positions)
+│           ├── tile.js                     # tile model (position, value)
+│           ├── html_actuator.js            # DOM rendering of grid/tiles/score/messages
+│           ├── keyboard_input_manager.js   # input: keyboard, touch/swipe, restart/retry
+│           ├── local_storage_manager.js    # persistence of game state, score, best score
+│           ├── animframe_polyfill.js
+│           ├── bind_polyfill.js
+│           └── classlist_polyfill.js
+└── infra/                  # AWS CDK app (Python) — deploys app/ to ECS Fargate
+    ├── app.py              # CDK entry point; instantiates Game2048Stack
+    ├── cdk.json            # CDK Toolkit config ("app": "python3 app.py")
+    ├── requirements.txt    # aws-cdk-lib, constructs
+    ├── requirements-dev.txt
+    ├── .gitignore          # ignores .venv, cdk.out, __pycache__
+    ├── .venv/              # local virtualenv (not committed)
+    └── stacks/
+        ├── __init__.py
+        └── game_service_stack.py   # VPC, ECS cluster, DockerImageAsset, ALB + Fargate service
 ```
 
-## Conventions
+## Conventions — game code (`app/game/`)
 
 - Each `.js` file defines a single constructor/module attached to the global scope (e.g. `GameManager`, `Grid`, `Tile`) — no module system (no CommonJS/ES modules)
 - Prototype-based "classes": methods defined via `Thing.prototype.method = function () {}`
@@ -34,3 +45,12 @@
 - `keyboard_input_manager.js` is the only file that binds input events (keydown, touch, click) — emits events (`move`, `restart`, `keepPlaying`) that `game_manager.js` listens to via `.on()`
 - Script load order in `index.html` matters: polyfills → input/actuator → grid/tile → storage → game_manager → application. Preserve this order if adding new scripts.
 - Load event to bootstrap the game lives in `application.js`
+
+## Conventions — infrastructure (`infra/`)
+
+- Python CDK v2. One stack (`GameServiceStack`) covering network, cluster, image asset and service; stack classes live under `stacks/`, one file per stack
+- Prefer L2/L3 constructs (`ecs_patterns.ApplicationLoadBalancedFargateService`) over raw `Cfn*` resources
+- No physical resource names are hardcoded — CDK generates them so the stack can be deployed more than once per account
+- The Docker build context is passed into the stack as the `docker_context_path` prop from `app.py`, resolved from the repo root via `pathlib`. Don't hardcode relative paths inside the stack, they break when `cdk` runs from a different cwd
+- Tunables (`cpu`, `memory_limit_mib`, `desired_count`, `container_port`, `max_azs`, `nat_gateways`) are keyword-only constructor props with defaults, not environment variable lookups
+- `app/` is the Docker build context, so anything the image needs must live under `app/`. The `Dockerfile` `COPY game/ ...` path is relative to `app/`
