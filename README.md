@@ -146,9 +146,19 @@ account. Two things to know before it works:
   [app.kiro.dev](https://app.kiro.dev) and add it under Settings → Secrets and variables → Actions.
   Without it the step is skipped and the rest of the workflow still runs. The agent runs with
   `--trust-tools=fs_read`, so it can read and search the repo but cannot write to it or run commands.
-- **CodeBuild's GitHub credential is account-level**, one per server type and region. If CodeBuild in
-  this account is already connected to GitHub, creating it again fails the deploy — pass
-  `manage_github_source_credential=False` to `PipelineStack` and it will use the existing connection.
+- **CodeBuild's GitHub credential is account-level**, one per server type and region, rather than a
+  property of the project. If CodeBuild in this account is already connected to GitHub, creating it
+  again fails the deploy — pass `manage_github_source_credential=False` to `PipelineStack` and it will
+  use the existing connection.
+
+The connection is wired up in exactly two places, and the split matters. It is registered once as the
+account's default GitHub credential (`AWS::CodeBuild::SourceCredential`), and the project's service
+role is granted `codeconnections:GetConnection`/`GetConnectionToken`/`UseConnection` on it so builds
+can redeem it for a GitHub token. The connection ARN deliberately does **not** appear on the project's
+own `Source.Auth`: that counts as passing a connection to a service, which requires
+`codeconnections:PassConnection`, and its `PassedToService` condition doesn't recognise CodeBuild.
+Setting it makes CloudFormation reject the project with `User is not authorized to access connection`
+however much IAM access the deploy role has.
 
 Fork pull requests are skipped by design: a self-hosted runner executing fork code would be running
 arbitrary code with the project's IAM role.

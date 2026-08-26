@@ -344,11 +344,20 @@ class PipelineStack(Stack):
         Authentication reuses the pipeline's CodeConnections connection through
         an ``AWS::CodeBuild::SourceCredential`` of type ``CODECONNECTIONS``,
         which keeps the "no GitHub token in the account" property the pipeline
-        already has. Note that credential is an *account-level* singleton per
-        (server type, region): if CodeBuild in this account is already
-        connected to GitHub, creating it again fails, so set
-        ``manage_github_source_credential=False`` and let the project fall back
-        to the existing default connection.
+        already has. Two things about that:
+
+        * The credential is an *account-level* singleton per (server type,
+          region), not a property of this project. If CodeBuild in this account
+          is already connected to GitHub, creating it again fails, so set
+          ``manage_github_source_credential=False`` and let the project use the
+          credential that is already there.
+        * The connection ARN must not also appear on the project itself as
+          ``Source.Auth``. See the comment at that point below - it is what
+          makes CloudFormation reject the project outright.
+
+        The project's service role separately needs to be allowed to redeem the
+        connection for a GitHub token, which is the ``codeconnections`` policy
+        near the end.
         """
         owner, _, repo = repository.partition("/")
         if not owner or not repo:
@@ -444,17 +453,39 @@ class PipelineStack(Stack):
                 # ARN, not a secret.
                 token=connection_arn,
             )
-            # Point the project at that connection explicitly rather than
-            # relying on whichever GitHub credential the account defaults to.
-            cfn_project.add_property_override(
-                "Source.Auth",
-                {"Type": "CODECONNECTIONS", "Resource": connection_arn},
-            )
-            # The webhook is created as part of the project, so the credential
-            # has to exist first.
+            # The webhook is created as part of the project, so the account's
+            # GitHub credential has to exist first.
             cfn_project.add_dependency(credential)
 
+        # Do NOT also set `Source.Auth` to the connection ARN on the project.
+        # Naming a connection inline in a resource definition is "passing a
+        # connection to a service", which requires codeconnections:
+        # PassConnection on the deploying principal - and the PassedToService
+        # condition only recognises codepipeline, proton and codeguru-reviewer,
+        # not codebuild. CloudFormation fails the project with
+        # "User is not authorized to access connection <arn>"
+        # (OAuthProviderException) even when the deploy role is an admin.
+        # The account-level SourceCredential above is the supported route: it
+        # becomes the default GitHub credential and the project picks it up
+        # without referencing the connection itself.
+
         # --- Runner permissions ------------------------------------------
+        # The project's own role is what exchanges the connection for a GitHub
+        # token when it clones the repo and registers the runner. Without this
+        # the project is created but every build fails in Download_Source with
+        # "authentication required for primary source". Scoped to the one
+        # connection.
+        project.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "codeconnections:GetConnection",
+                    "codeconnections:GetConnectionToken",
+                    "codeconnections:UseConnection",
+                ],
+                resources=[connection_arn],
+            )
+        )
+
         # The workflow's `cdk diff` step compares the synthesized template
         # against what is deployed, which is a read of the live stack. Scoped
         # to the stacks this repo owns; the trailing /* is the stack id suffix
